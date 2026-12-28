@@ -12,7 +12,7 @@ let randomPuzzleSolved = false;
 let autoNewPuzzlePending = false;
 
 function normalizeWord(word) {
-    return word
+    return String(word ?? "")
         .toLowerCase()
         .normalize("NFD")
         .replace(/[\u0300-\u036f]/g, "")
