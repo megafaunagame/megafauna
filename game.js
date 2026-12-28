@@ -16,7 +16,7 @@ let currentState = null;
 // ---------- Basic utilities ----------
 
 function normalizeWord(value) {
-    return String(value).toLowerCase().replace(/[^a-z]/g, "");
+    return String(value ?? "").toLowerCase().replace(/[^a-z]/g, "");
 }
 
 function wordToMask(word) {
