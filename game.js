@@ -1,642 +1,488 @@
+// Megafauna — daily word-parity game
+// Daily data format: { "YYYY-MM-DD": ["target1", "target2", ... five targets] }
 
-// Megafauna — daily game logic
-// Required files: daily-puzzles.json and words_enable.txt
-// No solver, equivalence finder, curated-challenge code, or devtools code.
-
-const STORAGE_KEY = "megafauna-daily-v1";
-const DAILY_FILE = "daily-puzzles.json";
 const DICTIONARY_FILE = "words_enable.txt";
+const DAILY_PUZZLES_FILE = "daily-puzzles.json";
+const STORAGE_PREFIX = "megafauna-daily-v2";
+const SINGAPORE_TIME_ZONE = "Asia/Singapore";
+const DEFAULT_HINT_TEXT = "Find out how many one-word solutions exist and their lengths.";
 
 let dictionary = new Set();
-let dailyData = {};
-let currentDate = "";
-let currentPuzzle = null;
-let currentState = null;
+let dictionaryLoaded = false;
+let puzzleData = {};
+let availableDates = [];
+let selectedDate = "";
+let dailyTargets = [];
+let selectedPuzzleIndex = -1;
+let session = null;
+let activeSince = null;
+let timerInterval = null;
 
-// ---------- Basic utilities ----------
+let target = "";
+let targetMask = 0;
+let currentMask = 0;
+let playedWords = [];
+let addedPairs = "";
+let puzzleSolved = false;
+let attemptStarted = false;
+let solutionHintUsed = false;
+let solutionHintText = DEFAULT_HINT_TEXT;
+let shuffledDisplay = "";
+let lastShareText = "";
 
 function normalizeWord(value) {
-    return String(value ?? "").toLowerCase().replace(/[^a-z]/g, "");
+    return String(value ?? "").toLowerCase().normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "").replace(/[^a-z]/g, "");
 }
 
 function wordToMask(word) {
     let mask = 0;
-
-    for (const letter of normalizeWord(word)) {
-        mask ^= 1 << (letter.charCodeAt(0) - 97);
-    }
-
-    return mask >>> 0;
+    for (const letter of normalizeWord(word)) mask ^= (1 << (letter.charCodeAt(0) - 97));
+    return mask;
 }
 
-function singaporeDate() {
-    return new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Singapore",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit"
-    }).format(new Date());
+function maskToLetters(mask) {
+    let letters = "";
+    for (let i = 0; i < 26; i++) if ((mask & (1 << i)) !== 0) letters += String.fromCharCode(97 + i).toUpperCase();
+    return letters || "—";
 }
 
-function isValidDateKey(date) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
-
-    const parsed = new Date(`${date}T00:00:00Z`);
-
-    return Number.isFinite(parsed.getTime()) &&
-        parsed.toISOString().slice(0, 10) === date;
+function getSingaporeDate() {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: SINGAPORE_TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit"
+    }).formatToParts(new Date());
+    const values = {};
+    for (const part of parts) values[part.type] = part.value;
+    return `${values.year}-${values.month}-${values.day}`;
 }
 
-function getSavedStates() {
+function sessionStorageKey(date) { return `${STORAGE_PREFIX}:${date}:session`; }
+function puzzleStorageKey(date, index) { return `${STORAGE_PREFIX}:${date}:puzzle:${index}`; }
+
+function showMessage(message, type = "") {
+    const element = document.getElementById("message");
+    element.textContent = message;
+    element.className = type;
+}
+
+function readJSON(key) {
+    try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
+}
+
+function saveSession() {
+    if (!selectedDate || !session) return;
+    try { localStorage.setItem(sessionStorageKey(selectedDate), JSON.stringify(session)); }
+    catch (error) { console.warn("Could not save daily session:", error); }
+}
+
+function savePuzzleState() {
+    if (!selectedDate || selectedPuzzleIndex < 0) return;
+    const state = { currentMask, playedWords, addedPairs, puzzleSolved, attemptStarted, solutionHintUsed, solutionHintText };
+    try { localStorage.setItem(puzzleStorageKey(selectedDate, selectedPuzzleIndex), JSON.stringify(state)); }
+    catch (error) { console.warn("Could not save puzzle progress:", error); }
+}
+
+function readPuzzleState(date, index) {
+    return readJSON(puzzleStorageKey(date, index));
+}
+
+function restorePuzzleState() {
+    const saved = readPuzzleState(selectedDate, selectedPuzzleIndex) || {};
+    currentMask = Number.isInteger(saved.currentMask) ? saved.currentMask : targetMask;
+    playedWords = Array.isArray(saved.playedWords) ? saved.playedWords : [];
+    addedPairs = typeof saved.addedPairs === "string" ? saved.addedPairs : "";
+    puzzleSolved = Boolean(saved.puzzleSolved);
+    attemptStarted = Boolean(saved.attemptStarted);
+    solutionHintUsed = Boolean(saved.solutionHintUsed);
+    solutionHintText = typeof saved.solutionHintText === "string" ? saved.solutionHintText : DEFAULT_HINT_TEXT;
+    shuffledDisplay = "";
+}
+
+async function loadGameData() {
     try {
-        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-
-        return saved && typeof saved === "object" && !Array.isArray(saved)
-            ? saved
-            : {};
-    } catch {
-        return {};
-    }
-}
-
-function saveState() {
-    if (!currentPuzzle || !currentState) return;
-
-    const allStates = getSavedStates();
-    allStates[`${currentDate}:${currentPuzzle.index}`] = currentState;
-
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(allStates));
-}
-
-function element(id) {
-    return document.getElementById(id);
-}
-
-function setText(id, value) {
-    const node = element(id);
-    if (node) node.textContent = value;
-}
-
-function setDisabled(id, disabled) {
-    const node = element(id);
-    if (node) node.disabled = disabled;
-}
-
-// ---------- Loading ----------
-
-async function startGame() {
-    try {
-        const [dictionaryResponse, puzzlesResponse] = await Promise.all([
-            fetch(DICTIONARY_FILE),
-            fetch(DAILY_FILE)
-        ]);
-
-        if (!dictionaryResponse.ok) {
-            throw new Error(`Could not load ${DICTIONARY_FILE}.`);
+        const [dictionaryResponse, puzzleResponse] = await Promise.all([fetch(DICTIONARY_FILE), fetch(DAILY_PUZZLES_FILE)]);
+        if (!dictionaryResponse.ok) throw new Error(`Could not load ${DICTIONARY_FILE} (${dictionaryResponse.status}).`);
+        if (!puzzleResponse.ok) throw new Error(`Could not load ${DAILY_PUZZLES_FILE} (${puzzleResponse.status}).`);
+        const [dictionaryText, loadedPuzzleData] = await Promise.all([dictionaryResponse.text(), puzzleResponse.json()]);
+        dictionary = new Set(dictionaryText.split(/\r?\n/).map(line => normalizeWord(line.trim())).filter(Boolean));
+        dictionaryLoaded = true;
+        if (!loadedPuzzleData || typeof loadedPuzzleData !== "object" || Array.isArray(loadedPuzzleData)) {
+            throw new Error("daily-puzzles.json must be an object whose keys are dates.");
         }
-
-        if (!puzzlesResponse.ok) {
-            throw new Error(`Could not load ${DAILY_FILE}.`);
-        }
-
-        dictionary = new Set(
-            (await dictionaryResponse.text())
-                .split(/\r?\n/)
-                .map(word => word.trim().toLowerCase())
-                .filter(word => /^[a-z]+$/.test(word))
-        );
-
-        const rawDailyData = await puzzlesResponse.json();
-
-        if (
-            !rawDailyData ||
-            typeof rawDailyData !== "object" ||
-            Array.isArray(rawDailyData)
-        ) {
-            throw new Error(
-                `${DAILY_FILE} must contain an object whose date keys map to arrays of target strings.`
-            );
-        }
-
-        const today = singaporeDate();
-        currentDate = today;
-
-        // Only retain today's and earlier puzzles.
-        // Future-dated entries cannot be loaded by the game.
-        dailyData = {};
-
-        for (const [date, targets] of Object.entries(rawDailyData)) {
-            if (!isValidDateKey(date) || date > today) continue;
-
-            if (
-                !Array.isArray(targets) ||
-                targets.length !== 5 ||
-                !targets.every(
-                    target =>
-                        typeof target === "string" &&
-                        normalizeWord(target).length > 0
-                )
-            ) {
-                throw new Error(
-                    `Invalid puzzle data for ${date}: expected exactly five non-empty target strings.`
-                );
-            }
-
-            dailyData[date] = targets.map(target => normalizeWord(target));
-        }
-
-        const datePicker = element("archiveDate");
-
-        if (datePicker) {
-            datePicker.value = today;
-            datePicker.max = today;
-            datePicker.addEventListener("change", () => {
-                loadDate(datePicker.value);
-            });
-        }
-
-        loadDate(today);
-
-        setText(
-            "gameStatus",
-            `Dictionary loaded · ${dictionary.size.toLocaleString()} words`
-        );
-
+        puzzleData = loadedPuzzleData;
+        availableDates = Object.keys(puzzleData).filter(isValidDateKey).sort((a, b) => b.localeCompare(a));
+        populateArchiveSelector();
+        const today = getSingaporeDate();
+        selectDate(Object.prototype.hasOwnProperty.call(puzzleData, today) ? today : (availableDates[0] || today));
     } catch (error) {
-        setText("gameStatus", `Unable to load the game: ${error.message}`);
         console.error(error);
+        document.getElementById("puzzleDateLabel").textContent = "Unable to load puzzles";
+        document.getElementById("target").textContent = "—";
+        showMessage(`${error.message} Make sure both data files are in the same folder as index.html.`, "error");
+        document.getElementById("puzzlePicker").replaceChildren();
     }
 }
 
-// ---------- Daily puzzle selection ----------
+function isValidDateKey(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(`${value}T00:00:00Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
 
-function loadDate(date) {
-    const today = singaporeDate();
+function populateArchiveSelector() {
+    const selector = document.getElementById("archiveSelect");
+    selector.replaceChildren();
+    if (!availableDates.length) {
+        const option = document.createElement("option"); option.value = ""; option.textContent = "No dates configured";
+        selector.appendChild(option); selector.disabled = true; return;
+    }
+    selector.disabled = false;
+    for (const date of availableDates) {
+        const option = document.createElement("option"); option.value = date;
+        option.textContent = date === getSingaporeDate() ? `${date} · Today` : date;
+        selector.appendChild(option);
+    }
+}
 
-    // Reject invalid dates and future dates.
-    if (!isValidDateKey(date) || date > today) {
-        const datePicker = element("archiveDate");
+function stopActivePuzzleTimer() {
+    if (activeSince === null || selectedPuzzleIndex < 0 || !session) return;
+    const elapsed = Math.max(0, Date.now() - activeSince);
+    session.puzzleTimes[selectedPuzzleIndex] = (session.puzzleTimes[selectedPuzzleIndex] || 0) + elapsed;
+    activeSince = null;
+    saveSession();
+}
 
-        if (datePicker) {
-            datePicker.value = currentDate || today;
-        }
+function startActivePuzzleTimer() {
+    if (!session?.started || session.completed || selectedPuzzleIndex < 0 || puzzleSolved || activeSince !== null) return;
+    activeSince = Date.now();
+}
 
+function getPuzzleElapsed(index) {
+    const stored = session?.puzzleTimes?.[index] || 0;
+    return stored + (index === selectedPuzzleIndex && activeSince !== null ? Math.max(0, Date.now() - activeSince) : 0);
+}
+
+function getTotalElapsed() {
+    return dailyTargets.reduce((sum, _, index) => sum + getPuzzleElapsed(index), 0);
+}
+
+function formatTime(milliseconds) {
+    const totalSeconds = Math.floor(milliseconds / 1000);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    return hours > 0
+        ? `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
+        : `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function updateTimerDisplay() {
+    document.getElementById("totalTimer").textContent = formatTime(getTotalElapsed());
+    for (let i = 0; i < 5; i++) {
+        const timer = document.getElementById(`puzzleTime${i + 1}`);
+        if (timer) timer.textContent = formatTime(getPuzzleElapsed(i));
+    }
+}
+
+function startTimerRefresh() {
+    if (timerInterval !== null) clearInterval(timerInterval);
+    timerInterval = setInterval(updateTimerDisplay, 200);
+    updateTimerDisplay();
+}
+
+function selectDate(date) {
+    stopActivePuzzleTimer();
+    if (timerInterval !== null) { clearInterval(timerInterval); timerInterval = null; }
+    selectedDate = date;
+    dailyTargets = Array.isArray(puzzleData[date]) && puzzleData[date].length === 5 ? puzzleData[date].slice() : [];
+    if (dailyTargets.length !== 5 || dailyTargets.some(word => typeof word !== "string" || !normalizeWord(word))) dailyTargets = [];
+    session = readJSON(sessionStorageKey(date)) || { started: false, completed: false, puzzleTimes: [0, 0, 0, 0, 0] };
+    if (!Array.isArray(session.puzzleTimes) || session.puzzleTimes.length !== 5) session.puzzleTimes = [0, 0, 0, 0, 0];
+    session.puzzleTimes = session.puzzleTimes.map(value => Number.isFinite(value) && value >= 0 ? value : 0);
+    document.getElementById("archiveSelect").value = availableDates.includes(date) ? date : "";
+    document.getElementById("headerDate").textContent = date || "DAILY PUZZLES";
+    document.getElementById("puzzleDateLabel").textContent = date === getSingaporeDate() ? `TODAY · ${date}` : `ARCHIVE · ${date}`;
+    selectedPuzzleIndex = 0;
+    if (!dailyTargets.length) { selectedPuzzleIndex = -1; showNoPuzzleState(); return; }
+    if (session.started && !session.completed) {
+        const firstUnsolved = dailyTargets.findIndex((_, index) => !readPuzzleState(date, index)?.puzzleSolved);
+        if (firstUnsolved !== -1) selectedPuzzleIndex = firstUnsolved;
+    }
+    renderPuzzlePicker();
+    document.getElementById("startSection").hidden = session.started;
+    document.getElementById("puzzlePicker").hidden = !session.started;
+    document.getElementById("gameArea").hidden = !session.started;
+    if (!session.started) {
+        document.getElementById("totalTimer").textContent = "00:00";
+        showMessage("Press Start when you're ready. All five targets will be revealed together.");
         return;
     }
+    if (session.completed) { showDailyCompletion(); return; }
+    loadSelectedPuzzle();
+    startActivePuzzleTimer();
+    startTimerRefresh();
+}
 
-    currentDate = date;
+function showNoPuzzleState() {
+    stopActivePuzzleTimer();
+    document.getElementById("startSection").hidden = true;
+    document.getElementById("puzzlePicker").hidden = true;
+    document.getElementById("gameArea").hidden = true;
+    document.getElementById("dailyCompletion").hidden = true;
+    document.getElementById("puzzlePicker").replaceChildren();
+    showMessage("This date needs exactly five target words in daily-puzzles.json.", "error");
+}
 
-    const targets = dailyData[date] || [];
-    const selector = element("puzzleSelector");
-
-    if (selector) {
-        selector.replaceChildren();
-
-        targets.forEach((target, index) => {
-            const option = document.createElement("option");
-
-            option.value = String(index);
-
-            const difficulty = index + 1;
-
-            option.textContent =
-                `${"★".repeat(difficulty)}${"☆".repeat(5 - difficulty)} — Puzzle ${difficulty}`;
-
-            selector.appendChild(option);
+function renderPuzzlePicker() {
+    const picker = document.getElementById("puzzlePicker");
+    picker.replaceChildren();
+    for (let i = 0; i < 5; i++) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "puzzle-tab";
+        button.disabled = !session?.started || session.completed;
+        const stars = document.createElement("span"); stars.className = "stars";
+        stars.textContent = "★".repeat(i + 1) + "☆".repeat(4 - i);
+        const label = document.createElement("span"); label.className = "tab-status";
+        const time = document.createElement("span"); time.className = "tab-time"; time.id = `puzzleTime${i + 1}`;
+        const state = readPuzzleState(selectedDate, i);
+        label.textContent = state?.puzzleSolved ? "Solved" : `Puzzle ${i + 1}`;
+        time.textContent = formatTime(session?.puzzleTimes?.[i] || 0);
+        button.append(stars, label, time);
+        if (i === selectedPuzzleIndex) button.classList.add("active");
+        if (state?.puzzleSolved) button.classList.add("solved");
+        button.addEventListener("click", () => {
+            if (!session?.started || session.completed || i === selectedPuzzleIndex) return;
+            stopActivePuzzleTimer();
+            selectedPuzzleIndex = i;
+            loadSelectedPuzzle();
+            startActivePuzzleTimer();
+            updateTimerDisplay();
+            renderPuzzlePicker();
         });
-
-        selector.disabled = targets.length === 0;
-
-        selector.onchange = () => {
-            loadPuzzle(Number(selector.value));
-        };
+        picker.appendChild(button);
     }
-
-    if (targets.length === 0) {
-        currentPuzzle = null;
-        currentState = null;
-
-        setText("target", "—");
-        setText("difficulty", "");
-        setText("gameMessage", "No puzzles are available for this date.");
-        setText("score", "—");
-        setText("wordList", "");
-        setText("remaining", "");
-        setText("thinkingAidStatus", "Not unlocked.");
-        setText("solutionHintResult", "");
-
-        updateControls();
-        return;
-    }
-
-    loadPuzzle(0);
 }
 
-function loadPuzzle(index) {
-    const targets = dailyData[currentDate] || [];
+function startDailyGame() {
+    if (dailyTargets.length !== 5 || session.started) return;
+    session.started = true;
+    session.completed = false;
+    session.puzzleTimes = [0, 0, 0, 0, 0];
+    saveSession();
+    document.getElementById("startSection").hidden = true;
+    document.getElementById("puzzlePicker").hidden = false;
+    document.getElementById("gameArea").hidden = false;
+    selectedPuzzleIndex = 0;
+    renderPuzzlePicker();
+    loadSelectedPuzzle();
+    startActivePuzzleTimer();
+    startTimerRefresh();
+    showMessage("The clock is running. Good luck!");
+}
 
-    if (!Number.isInteger(index) || index < 0 || index >= targets.length) {
-        return;
-    }
-
-    const target = targets[index];
-
-    // Difficulty comes from the position in the day's array.
-    currentPuzzle = {
-        target,
-        index,
-        difficulty: index + 1
-    };
-
-    const allStates = getSavedStates();
-    const key = `${currentDate}:${index}`;
-    const savedState = allStates[key];
-
-    // Restore saved progress, if available.
-    currentState = savedState &&
-        Array.isArray(savedState.words) &&
-        Number.isInteger(savedState.mask) &&
-        typeof savedState.score === "number"
-        ? {
-            mask: savedState.mask >>> 0,
-            words: savedState.words,
-            score: savedState.score,
-            thinkingAidUsed: Boolean(savedState.thinkingAidUsed),
-            solutionHintUsed: Boolean(savedState.solutionHintUsed),
-            solutionHintText:
-                typeof savedState.solutionHintText === "string"
-                    ? savedState.solutionHintText
-                    : "",
-            addedPairs:
-                typeof savedState.addedPairs === "string"
-                    ? savedState.addedPairs
-                    : "",
-            committed: Boolean(savedState.committed),
-            solved: Boolean(savedState.solved),
-            shuffledLetters: ""
-        }
-        : {
-            mask: wordToMask(target),
-            words: [],
-            score: 100,
-            thinkingAidUsed: false,
-            solutionHintUsed: false,
-            solutionHintText: "",
-            addedPairs: "",
-            committed: false,
-            solved: false,
-            shuffledLetters: ""
-        };
-
-    setText("target", target.toUpperCase());
-
-    setText(
-        "difficulty",
-        `${"★".repeat(currentPuzzle.difficulty)}${"☆".repeat(5 - currentPuzzle.difficulty)}`
-    );
-
-    setText("score", currentState.score);
-    setText("gameMessage", currentState.solved ? "Solved!" : "");
-
-    setText(
-        "thinkingAidStatus",
-        currentState.thinkingAidUsed
-            ? "Thinking Aid unlocked."
-            : "Thinking Aid not used."
-    );
-
-    setText("solutionHintResult", currentState.solutionHintText || "");
-
-    const input = element("wordInput");
-    if (input) input.value = "";
-
-    if (element("puzzleSelector")) {
-        element("puzzleSelector").value = String(index);
-    }
-
-    renderWordList();
+function loadSelectedPuzzle() {
+    const rawTarget = dailyTargets[selectedPuzzleIndex];
+    target = normalizeWord(rawTarget);
+    targetMask = wordToMask(target);
+    restorePuzzleState();
+    document.getElementById("target").textContent = rawTarget.toUpperCase();
+    document.getElementById("difficultyLabel").textContent = "★".repeat(selectedPuzzleIndex + 1) + "☆".repeat(4 - selectedPuzzleIndex);
+    document.getElementById("wordInput").value = "";
+    document.getElementById("solutionHintResult").textContent = solutionHintText;
+    document.getElementById("solutionHintButton").disabled = solutionHintUsed || puzzleSolved;
     renderRemaining();
-    updateControls();
+    renderPlayedWords();
+    renderPuzzleCompletion();
+    setPuzzleControlsDisabled(puzzleSolved);
+    if (puzzleSolved) showMessage("This puzzle is solved. Choose another puzzle.", "success");
+    else if (attemptStarted) showMessage("Your attempt is in progress. Keep going.");
+    else showMessage("Enter a word to begin.");
+    renderPuzzlePicker();
+    updateTimerDisplay();
 }
 
-// ---------- Display and controls ----------
-
-function renderWordList() {
-    const list = element("wordList");
-    if (!list) return;
-
-    list.replaceChildren();
-
-    if (!currentState) return;
-
-    for (const word of currentState.words) {
-        const item = document.createElement("li");
-        item.textContent = word;
-        list.appendChild(item);
-    }
+function setPuzzleControlsDisabled(disabled) {
+    document.getElementById("wordInput").disabled = disabled;
+    document.querySelector('#wordForm button[type="submit"]').disabled = disabled;
+    document.getElementById("shuffleButton").disabled = disabled;
+    document.getElementById("addPairsButton").disabled = disabled;
+    document.getElementById("revertButton").disabled = disabled;
+    document.getElementById("solutionHintButton").disabled = disabled || solutionHintUsed;
 }
 
 function renderRemaining() {
-    const remaining = element("remaining");
-    if (!remaining) return;
-
-    if (!currentState) {
-        remaining.textContent = "";
-        return;
-    }
-
-    if (!currentState.thinkingAidUsed) {
-        remaining.textContent =
-            "Unlock Thinking Aid to reveal the remaining letters.";
-        return;
-    }
-
-    const letters = [];
-
-    for (let i = 0; i < 26; i++) {
-        if (currentState.mask & (1 << i)) {
-            letters.push(String.fromCharCode(97 + i));
-        }
-    }
-
-    const expected = letters.join("") + currentState.addedPairs;
-    const previousOrder = currentState.shuffledLetters || "";
-
-    const sameLetters =
-        previousOrder.length === expected.length &&
-        previousOrder.split("").sort().join("") ===
-        expected.split("").sort().join("");
-
-    if (!sameLetters) {
-        currentState.shuffledLetters = "";
-    }
-
-    remaining.textContent =
-        (sameLetters ? previousOrder : expected) || "—";
-}
-
-function updateControls() {
-    const hasPuzzle = Boolean(currentPuzzle && currentState);
-    const finished = !hasPuzzle || currentState.solved;
-
-    setDisabled("wordInput", finished);
-    setDisabled("addWordButton", finished);
-
-    setDisabled(
-        "thinkingAidButton",
-        finished || currentState?.thinkingAidUsed
-    );
-
-    setDisabled(
-        "solutionHintButton",
-        finished || currentState?.solutionHintUsed
-    );
-
-    setDisabled("shareButton", !hasPuzzle);
-
-    const aidAvailable =
-        hasPuzzle &&
-        currentState.thinkingAidUsed &&
-        !currentState.solved;
-
-    setDisabled("shuffleButton", !aidAvailable);
-    setDisabled("addPairsButton", !aidAvailable);
-    setDisabled("revertButton", !aidAvailable);
-}
-
-function useThinkingAid() {
-    if (
-        !currentPuzzle ||
-        !currentState ||
-        currentState.thinkingAidUsed ||
-        currentState.solved
-    ) {
-        return;
-    }
-
-    currentState.thinkingAidUsed = true;
-    currentState.score = Math.max(0, currentState.score - 20);
-
-    setText("score", currentState.score);
-    setText("thinkingAidStatus", "Thinking Aid unlocked.");
-
-    renderRemaining();
-    updateControls();
-    saveState();
+    const remaining = document.getElementById("remaining");
+    let baseLetters;
+    if (shuffledDisplay) baseLetters = shuffledDisplay;
+    else if (playedWords.length === 0) {
+        const original = dailyTargets[selectedPuzzleIndex].toUpperCase();
+        const hasRepeatedLetter = /(.)[\s\S]*\1/i.test(original.replace(/[^a-z]/gi, ""));
+        baseLetters = hasRepeatedLetter ? original : maskToLetters(targetMask).toLowerCase();
+    } else baseLetters = maskToLetters(currentMask).toLowerCase();
+    remaining.textContent = `${baseLetters === "—" ? "—" : baseLetters}${addedPairs}`;
 }
 
 function shuffleLetters() {
-    if (
-        !currentState ||
-        !currentState.thinkingAidUsed ||
-        currentState.solved
-    ) {
-        return;
-    }
-
-    const letters = [];
-
-    for (let i = 0; i < 26; i++) {
-        if (currentState.mask & (1 << i)) {
-            letters.push(String.fromCharCode(97 + i));
-        }
-    }
-
-    letters.push(...currentState.addedPairs);
-
+    if (puzzleSolved) return;
+    let current = document.getElementById("remaining").textContent.replace(/—/g, "").replace(/[^a-z]/gi, "").toLowerCase();
+    if (addedPairs && current.endsWith(addedPairs)) current = current.slice(0, -addedPairs.length);
+    const letters = [...current];
     for (let i = letters.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
         [letters[i], letters[j]] = [letters[j], letters[i]];
     }
+    shuffledDisplay = letters.join("") || "—";
+    renderRemainingWithDisplay();
+}
 
-    currentState.shuffledLetters = letters.join("");
-
-    renderRemaining();
-    saveState();
+function renderRemainingWithDisplay() {
+    document.getElementById("remaining").textContent = `${shuffledDisplay}${addedPairs}`;
 }
 
 function addPairs() {
-    if (
-        !currentState ||
-        !currentState.thinkingAidUsed ||
-        currentState.solved
-    ) {
-        return;
-    }
-
-    const input = prompt("Enter the letter(s) to add twice.");
-
-    if (input === null) return;
-
+    if (puzzleSolved) return;
+    const input = window.prompt("Enter the letter(s) to add twice.");
+    if (input === null || !input.trim()) return;
     const letters = normalizeWord(input);
-    if (!letters) return;
-
-    currentState.addedPairs += letters + letters;
-    currentState.shuffledLetters = "";
-
+    if (!letters) return showMessage("Please enter at least one letter.", "error");
+    addedPairs += letters + letters;
+    shuffledDisplay = "";
     renderRemaining();
-    saveState();
+    savePuzzleState();
 }
 
 function revertPairs() {
-    if (
-        !currentState ||
-        !currentState.thinkingAidUsed ||
-        currentState.solved
-    ) {
-        return;
-    }
-
-    currentState.addedPairs = "";
-    currentState.shuffledLetters = "";
-
+    if (puzzleSolved || !addedPairs) return;
+    addedPairs = "";
+    shuffledDisplay = "";
     renderRemaining();
-    saveState();
+    savePuzzleState();
 }
 
 function revealSolutionHint() {
-    if (
-        !currentPuzzle ||
-        !currentState ||
-        currentState.solutionHintUsed ||
-        currentState.solved
-    ) {
-        return;
-    }
-
-    currentState.solutionHintUsed = true;
-    currentState.score = Math.max(0, currentState.score - 20);
-
-    const targetMask = wordToMask(currentPuzzle.target);
-    const targetWord = normalizeWord(currentPuzzle.target);
-    const lengths = [];
-
-    for (const word of dictionary) {
-        if (
-            word !== targetWord &&
-            wordToMask(word) === targetMask
-        ) {
-            lengths.push(word.length);
-        }
-    }
-
-    lengths.sort((a, b) => a - b);
-
-    currentState.solutionHintText = lengths.length
-        ? `${lengths.length} one-word solution(s); length(s): ${lengths.join(", ")}`
-        : "No one-word solutions found in the dictionary.";
-
-    setText("score", currentState.score);
-    setText("solutionHintResult", currentState.solutionHintText);
-
-    updateControls();
-    saveState();
+    if (solutionHintUsed || puzzleSolved) return;
+    solutionHintUsed = true;
+    const lengths = [...dictionary].filter(word => word !== target && wordToMask(word) === targetMask)
+        .map(word => word.length).sort((a, b) => a - b);
+    solutionHintText = lengths.length === 0
+        ? "No one-word solutions found in the dictionary."
+        : `${lengths.length} one-word solution(s). Lengths: ${lengths.join(", ")}.`;
+    document.getElementById("solutionHintResult").textContent = solutionHintText;
+    document.getElementById("solutionHintButton").disabled = true;
+    savePuzzleState();
 }
 
-// ---------- XOR game ----------
-
-function addWord() {
-    if (!currentPuzzle || !currentState || currentState.solved) {
-        return;
-    }
-
-    const input = element("wordInput");
-    const word = normalizeWord(input ? input.value : "");
-
-    if (!word) return;
-
-    if (!dictionary.has(word)) {
-        setText("gameMessage", "That word is not in the dictionary.");
-        return;
-    }
-
-    if (word === normalizeWord(currentPuzzle.target)) {
-        setText("gameMessage", "You cannot submit the target word.");
-        return;
-    }
-
-    currentState.committed = true;
-    currentState.words.push(word);
-
-    currentState.mask =
-        (currentState.mask ^ wordToMask(word)) >>> 0;
-
-    currentState.shuffledLetters = "";
-
-    if (input) {
-        input.value = "";
-        input.focus();
-    }
-
-    if (currentState.mask === 0) {
-        currentState.solved = true;
-
-        const count = currentState.words.length;
-
-        const multiplier =
-            count === 1 ? 1 :
-            count === 2 ? 0.5 :
-            count === 3 ? 0.25 : 0;
-
-        currentState.score =
-            Math.round(currentState.score * multiplier * 100) / 100;
-
-        setText(
-            "gameMessage",
-            `Solved in ${count} word(s)! Final score: ${currentState.score}.`
-        );
-    } else {
-        setText("gameMessage", "");
-    }
-
-    setText("score", currentState.score);
-
-    renderWordList();
+function addWord(rawWord) {
+    if (puzzleSolved) return;
+    const word = normalizeWord(rawWord);
+    if (!word) return showMessage("Enter a word first.", "error");
+    if (!dictionaryLoaded) return showMessage("The dictionary is still loading.", "error");
+    if (!dictionary.has(word)) return showMessage("That word is not in the ENABLE dictionary.", "error");
+    if (word === target) return showMessage("You cannot submit the target word.", "error");
+    attemptStarted = true;
+    currentMask ^= wordToMask(word);
+    playedWords.push(word);
+    shuffledDisplay = "";
+    document.getElementById("wordInput").value = "";
+    renderPlayedWords();
     renderRemaining();
-    updateControls();
-    saveState();
+    if (currentMask === 0) finishPuzzle();
+    else { showMessage("Word added. Keep going."); savePuzzleState(); }
 }
 
-// ---------- Sharing ----------
+function finishPuzzle() {
+    puzzleSolved = true;
+    stopActivePuzzleTimer();
+    setPuzzleControlsDisabled(true);
+    showMessage(`Puzzle solved in ${formatTime(session.puzzleTimes[selectedPuzzleIndex])}!`, "success");
+    renderPuzzleCompletion();
+    savePuzzleState();
+    renderPuzzlePicker();
+    if (dailyTargets.every((_, index) => readPuzzleState(selectedDate, index)?.puzzleSolved || (index === selectedPuzzleIndex && puzzleSolved))) {
+        session.completed = true;
+        saveSession();
+        showDailyCompletion();
+    }
+    updateTimerDisplay();
+}
 
-async function shareResult() {
-    if (!currentPuzzle || !currentState) return;
+function renderPlayedWords() {
+    const list = document.getElementById("wordList");
+    list.replaceChildren();
+    for (const word of playedWords) {
+        const item = document.createElement("li"); item.textContent = word; list.appendChild(item);
+    }
+    document.getElementById("wordCount").textContent = `${playedWords.length} ${playedWords.length === 1 ? "word" : "words"}`;
+}
 
-    const result = currentState.solved
-        ? `Megafauna ${currentDate} · ${"★".repeat(currentPuzzle.difficulty)} · ${currentState.words.length} word(s) · ${currentState.score}/100`
-        : `Megafauna ${currentDate} · ${"★".repeat(currentPuzzle.difficulty)} · In progress`;
+function renderPuzzleCompletion() {
+    const panel = document.getElementById("completion");
+    panel.hidden = !puzzleSolved;
+    if (!puzzleSolved) return;
+    document.getElementById("completionTitle").textContent = "Puzzle solved!";
+    document.getElementById("completionText").textContent = `${selectedDate} · ${"★".repeat(selectedPuzzleIndex + 1)} · ${formatTime(session.puzzleTimes[selectedPuzzleIndex])} · ${playedWords.length} ${playedWords.length === 1 ? "word" : "words"}`;
+}
 
+function showDailyCompletion() {
+    stopActivePuzzleTimer();
+    if (timerInterval !== null) { clearInterval(timerInterval); timerInterval = null; }
+    document.getElementById("gameArea").hidden = false;
+    document.getElementById("dailyCompletion").hidden = false;
+    document.getElementById("completion").hidden = true;
+    const rows = dailyTargets.map((_, index) => {
+        const elapsed = session.puzzleTimes[index] || 0;
+        return `Puzzle ${index + 1} ${"★".repeat(index + 1)}  ${formatTime(elapsed)}`;
+    });
+    const total = session.puzzleTimes.reduce((sum, value) => sum + value, 0);
+    const result = `MEGAFAUNA · DAILY RESULTS\n${selectedDate}\n\n${rows.join("\n")}\n\nTOTAL TIME  ${formatTime(total)}`;
+    document.getElementById("dailyCompletionText").textContent = result;
+    lastShareText = result;
+    document.getElementById("totalTimer").textContent = formatTime(total);
+    showMessage("All five puzzles solved. Excellent work!", "success");
+    renderPuzzlePicker();
+}
+
+async function copyResult() {
+    if (!lastShareText) return;
+    const button = document.getElementById("shareButton");
     try {
-        await navigator.clipboard.writeText(result);
-        setText("gameMessage", "Result copied to clipboard.");
+        await navigator.clipboard.writeText(lastShareText);
+        button.textContent = "Copied!";
     } catch {
-        setText("gameMessage", result);
+        const temporary = document.createElement("textarea");
+        temporary.value = lastShareText; document.body.appendChild(temporary); temporary.select();
+        const copied = document.execCommand("copy"); temporary.remove();
+        button.textContent = copied ? "Copied!" : "Copy unavailable";
     }
 }
 
-// ---------- Event wiring ----------
-
-document.addEventListener("DOMContentLoaded", () => {
-    const input = element("wordInput");
-
-    if (input) {
-        input.addEventListener("keydown", event => {
-            if (event.key === "Enter") addWord();
-        });
+// If the player leaves the page, pause the currently selected puzzle's clock.
+// Returning to the page resumes that puzzle; the total is the sum of puzzle clocks.
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopActivePuzzleTimer();
+    else if (session?.started && !session.completed && selectedPuzzleIndex >= 0 && !puzzleSolved) {
+        startActivePuzzleTimer(); updateTimerDisplay();
     }
-
-    const onClick = (id, fn) => {
-        const node = element(id);
-        if (node) node.addEventListener("click", fn);
-    };
-
-    onClick("addWordButton", addWord);
-    onClick("thinkingAidButton", useThinkingAid);
-    onClick("shuffleButton", shuffleLetters);
-    onClick("addPairsButton", addPairs);
-    onClick("revertButton", revertPairs);
-    onClick("solutionHintButton", revealSolutionHint);
-    onClick("shareButton", shareResult);
-
-    startGame();
 });
+
+// Page events.
+document.getElementById("startButton").addEventListener("click", startDailyGame);
+document.getElementById("wordForm").addEventListener("submit", event => {
+    event.preventDefault(); addWord(document.getElementById("wordInput").value);
+});
+document.getElementById("shuffleButton").addEventListener("click", shuffleLetters);
+document.getElementById("addPairsButton").addEventListener("click", addPairs);
+document.getElementById("revertButton").addEventListener("click", revertPairs);
+document.getElementById("solutionHintButton").addEventListener("click", revealSolutionHint);
+document.getElementById("archiveSelect").addEventListener("change", event => {
+    if (event.target.value) selectDate(event.target.value);
+});
+document.getElementById("todayButton").addEventListener("click", () => {
+    const today = getSingaporeDate();
+    if (Object.prototype.hasOwnProperty.call(puzzleData, today)) selectDate(today);
+    else showMessage("No puzzles have been configured for today yet.");
+});
+document.getElementById("shareButton").addEventListener("click", copyResult);
+
+loadGameData();
