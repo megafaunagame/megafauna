@@ -13,5 +13,26 @@
     "target",
     "string",
     "puzzle"
-  ]
+  ],
+  "2026-12-30": [
+    "Sam",
+    "Frodo",
+    "One Ring",
+    "Merry",
+    "Gollum"
+  ],
+  "2026-12-31": [
+    "Pippin",
+    "Frodo",
+    "Elf",
+    "Sméagol",
+    "Sauron"
+  ],
+  "2027-1-1": [
+    "Economics",
+    "Logic",
+    "Mathematics",
+    "Genetics",
+    "Astronomy"
+  ],
 }
