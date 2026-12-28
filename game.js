@@ -28,6 +28,8 @@ let attemptStarted = false;
 let solutionHintUsed = false;
 let solutionHintText = DEFAULT_HINT_TEXT;
 let shuffledDisplay = "";
+let manuallySimplified = false;
+let puzzleSolveTime = null;
 let lastShareText = "";
 
 function normalizeWord(value) {
@@ -77,7 +79,7 @@ function saveSession() {
 
 function savePuzzleState() {
     if (!selectedDate || selectedPuzzleIndex < 0) return;
-    const state = { currentMask, playedWords, addedPairs, puzzleSolved, attemptStarted, solutionHintUsed, solutionHintText };
+    const state = { currentMask, playedWords, addedPairs, puzzleSolved, attemptStarted, solutionHintUsed, solutionHintText, manuallySimplified, puzzleSolveTime };
     try { localStorage.setItem(puzzleStorageKey(selectedDate, selectedPuzzleIndex), JSON.stringify(state)); }
     catch (error) { console.warn("Could not save puzzle progress:", error); }
 }
@@ -95,6 +97,8 @@ function restorePuzzleState() {
     attemptStarted = Boolean(saved.attemptStarted);
     solutionHintUsed = Boolean(saved.solutionHintUsed);
     solutionHintText = typeof saved.solutionHintText === "string" ? saved.solutionHintText : DEFAULT_HINT_TEXT;
+    manuallySimplified = Boolean(saved.manuallySimplified);
+    puzzleSolveTime = Number.isFinite(saved.puzzleSolveTime) ? saved.puzzleSolveTime : (puzzleSolved ? (session?.puzzleTimes?.[selectedPuzzleIndex] || 0) : null);
     shuffledDisplay = "";
 }
 
@@ -153,7 +157,7 @@ function stopActivePuzzleTimer() {
 }
 
 function startActivePuzzleTimer() {
-    if (!session?.started || session.completed || selectedPuzzleIndex < 0 || puzzleSolved || activeSince !== null) return;
+    if (!session?.started || session.completed || selectedPuzzleIndex < 0 || activeSince !== null) return;
     activeSince = Date.now();
 }
 
@@ -250,6 +254,7 @@ function renderPuzzlePicker() {
         time.textContent = formatTime(session?.puzzleTimes?.[i] || 0);
         button.append(stars, label, time);
         if (i === selectedPuzzleIndex) button.classList.add("active");
+        if (state?.attemptStarted || (session?.started && i === 0)) button.classList.add("attempted");
         if (state?.puzzleSolved) button.classList.add("solved");
         button.addEventListener("click", () => {
             if (!session?.started || session.completed || i === selectedPuzzleIndex) return;
@@ -286,6 +291,7 @@ function loadSelectedPuzzle() {
     target = normalizeWord(rawTarget);
     targetMask = wordToMask(target);
     restorePuzzleState();
+    if (session?.started && !attemptStarted) { attemptStarted = true; savePuzzleState(); }
     document.getElementById("target").textContent = rawTarget.toUpperCase();
     document.getElementById("difficultyLabel").textContent = "★".repeat(selectedPuzzleIndex + 1) + "☆".repeat(4 - selectedPuzzleIndex);
     document.getElementById("wordInput").value = "";
@@ -308,6 +314,7 @@ function setPuzzleControlsDisabled(disabled) {
     document.getElementById("shuffleButton").disabled = disabled;
     document.getElementById("addPairsButton").disabled = disabled;
     document.getElementById("revertButton").disabled = disabled;
+    document.getElementById("simplifyButton").disabled = disabled;
     document.getElementById("solutionHintButton").disabled = disabled || solutionHintUsed;
 }
 
@@ -315,12 +322,20 @@ function renderRemaining() {
     const remaining = document.getElementById("remaining");
     let baseLetters;
     if (shuffledDisplay) baseLetters = shuffledDisplay;
-    else if (playedWords.length === 0) {
+    else if (playedWords.length === 0 && !manuallySimplified) {
         const original = dailyTargets[selectedPuzzleIndex].toUpperCase();
         const hasRepeatedLetter = /(.)[\s\S]*\1/i.test(original.replace(/[^a-z]/gi, ""));
         baseLetters = hasRepeatedLetter ? original : maskToLetters(targetMask).toLowerCase();
     } else baseLetters = maskToLetters(currentMask).toLowerCase();
     remaining.textContent = `${baseLetters === "—" ? "—" : baseLetters}${addedPairs}`;
+}
+
+function simplifyLetters() {
+    if (puzzleSolved) return;
+    manuallySimplified = true;
+    shuffledDisplay = "";
+    renderRemaining();
+    savePuzzleState();
 }
 
 function shuffleLetters() {
@@ -394,6 +409,7 @@ function addWord(rawWord) {
 function finishPuzzle() {
     puzzleSolved = true;
     stopActivePuzzleTimer();
+    puzzleSolveTime = session.puzzleTimes[selectedPuzzleIndex] || 0;
     setPuzzleControlsDisabled(true);
     showMessage(`Puzzle solved in ${formatTime(session.puzzleTimes[selectedPuzzleIndex])}!`, "success");
     renderPuzzleCompletion();
@@ -417,11 +433,20 @@ function renderPlayedWords() {
 }
 
 function renderPuzzleCompletion() {
-    const panel = document.getElementById("completion");
-    panel.hidden = !puzzleSolved;
+    const playArea = document.getElementById("puzzlePlayArea");
+    const summary = document.getElementById("solvedSummary");
+    playArea.hidden = puzzleSolved;
+    summary.hidden = !puzzleSolved;
     if (!puzzleSolved) return;
-    document.getElementById("completionTitle").textContent = "Puzzle solved!";
-    document.getElementById("completionText").textContent = `${selectedDate} · ${"★".repeat(selectedPuzzleIndex + 1)} · ${formatTime(session.puzzleTimes[selectedPuzzleIndex])} · ${playedWords.length} ${playedWords.length === 1 ? "word" : "words"}`;
+    document.getElementById("solvedTarget").textContent = dailyTargets[selectedPuzzleIndex].toUpperCase();
+    const list = document.getElementById("solvedWordList");
+    list.replaceChildren();
+    for (const word of playedWords) {
+        const item = document.createElement("li");
+        item.textContent = word;
+        list.appendChild(item);
+    }
+    document.getElementById("solvedPuzzleTime").textContent = formatTime(puzzleSolveTime ?? session.puzzleTimes[selectedPuzzleIndex] ?? 0);
 }
 
 function showDailyCompletion() {
@@ -429,7 +454,7 @@ function showDailyCompletion() {
     if (timerInterval !== null) { clearInterval(timerInterval); timerInterval = null; }
     document.getElementById("gameArea").hidden = false;
     document.getElementById("dailyCompletion").hidden = false;
-    document.getElementById("completion").hidden = true;
+    document.getElementById("solvedSummary").hidden = true;
     const rows = dailyTargets.map((_, index) => {
         const elapsed = session.puzzleTimes[index] || 0;
         return `Puzzle ${index + 1} ${"★".repeat(index + 1)}  ${formatTime(elapsed)}`;
@@ -461,7 +486,7 @@ async function copyResult() {
 // Returning to the page resumes that puzzle; the total is the sum of puzzle clocks.
 document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopActivePuzzleTimer();
-    else if (session?.started && !session.completed && selectedPuzzleIndex >= 0 && !puzzleSolved) {
+    else if (session?.started && !session.completed && selectedPuzzleIndex >= 0) {
         startActivePuzzleTimer(); updateTimerDisplay();
     }
 });
@@ -474,6 +499,7 @@ document.getElementById("wordForm").addEventListener("submit", event => {
 document.getElementById("shuffleButton").addEventListener("click", shuffleLetters);
 document.getElementById("addPairsButton").addEventListener("click", addPairs);
 document.getElementById("revertButton").addEventListener("click", revertPairs);
+document.getElementById("simplifyButton").addEventListener("click", simplifyLetters);
 document.getElementById("solutionHintButton").addEventListener("click", revealSolutionHint);
 document.getElementById("archiveSelect").addEventListener("change", event => {
     if (event.target.value) selectDate(event.target.value);
