@@ -5,6 +5,7 @@ const DICTIONARY_FILE = "words_enable.txt";
 const DAILY_PUZZLES_FILE = "daily-puzzles.json";
 const STORAGE_PREFIX = "megafauna-daily-v2";
 const SINGAPORE_TIME_ZONE = "Asia/Singapore";
+const ALLOW_FUTURE_DATES = true;
 const DEFAULT_HINT_TEXT = "Find out how many one-word solutions exist and their lengths.";
 
 let dictionary = new Set();
@@ -114,10 +115,20 @@ async function loadGameData() {
             throw new Error("daily-puzzles.json must be an object whose keys are dates.");
         }
         puzzleData = loadedPuzzleData;
-        availableDates = Object.keys(puzzleData).filter(isValidDateKey).sort((a, b) => b.localeCompare(a));
-        populateArchiveSelector();
         const today = getSingaporeDate();
-        selectDate(Object.prototype.hasOwnProperty.call(puzzleData, today) ? today : (availableDates[0] || today));
+
+availableDates = Object.keys(puzzleData)
+    .filter(isValidDateKey)
+    .filter(date => ALLOW_FUTURE_DATES || date <= today)
+    .sort((a, b) => b.localeCompare(a));
+
+populateArchiveSelector();
+
+selectDate(
+    availableDates.includes(today)
+        ? today
+        : (availableDates[0] || today)
+);
     } catch (error) {
         console.error(error);
         document.getElementById("puzzleDateLabel").textContent = "Unable to load puzzles";
@@ -292,7 +303,7 @@ function loadSelectedPuzzle() {
     targetMask = wordToMask(target);
     restorePuzzleState();
     if (session?.started && !attemptStarted) { attemptStarted = true; savePuzzleState(); }
-    document.getElementById("target").textContent = rawTarget.toUpperCase();
+    document.getElementById("target").textContent = rawTarget;
     document.getElementById("difficultyLabel").textContent = "★".repeat(selectedPuzzleIndex + 1) + "☆".repeat(4 - selectedPuzzleIndex);
     document.getElementById("wordInput").value = "";
     document.getElementById("solutionHintResult").textContent = solutionHintText;
@@ -323,10 +334,12 @@ function renderRemaining() {
     let baseLetters;
     if (shuffledDisplay) baseLetters = shuffledDisplay;
     else if (playedWords.length === 0 && !manuallySimplified) {
-        const original = dailyTargets[selectedPuzzleIndex].toUpperCase();
-        const hasRepeatedLetter = /(.)[\s\S]*\1/i.test(original.replace(/[^a-z]/gi, ""));
-        baseLetters = hasRepeatedLetter ? original : maskToLetters(targetMask).toLowerCase();
-    } else baseLetters = maskToLetters(currentMask).toLowerCase();
+    const original = normalizeWord(dailyTargets[selectedPuzzleIndex]);
+    const hasRepeatedLetter = /([a-z]).*\1/.test(original);
+    baseLetters = hasRepeatedLetter ? original : maskToLetters(targetMask).toLowerCase();
+} else {
+    baseLetters = maskToLetters(currentMask).toLowerCase();
+}
     remaining.textContent = `${baseLetters === "—" ? "—" : baseLetters}${addedPairs}`;
 }
 
@@ -438,7 +451,7 @@ function renderPuzzleCompletion() {
     playArea.hidden = puzzleSolved;
     summary.hidden = !puzzleSolved;
     if (!puzzleSolved) return;
-    document.getElementById("solvedTarget").textContent = dailyTargets[selectedPuzzleIndex].toUpperCase();
+    document.getElementById("solvedTarget").textContent = dailyTargets[selectedPuzzleIndex];
     const list = document.getElementById("solvedWordList");
     list.replaceChildren();
     for (const word of playedWords) {
@@ -481,16 +494,6 @@ async function copyResult() {
         button.textContent = copied ? "Copied!" : "Copy unavailable";
     }
 }
-
-// If the player leaves the page, pause the currently selected puzzle's clock.
-// Returning to the page resumes that puzzle; the total is the sum of puzzle clocks.
-document.addEventListener("visibilitychange", () => {
-    if (document.hidden) stopActivePuzzleTimer();
-    else if (session?.started && !session.completed && selectedPuzzleIndex >= 0) {
-        startActivePuzzleTimer(); updateTimerDisplay();
-    }
-});
-
 // Page events.
 document.getElementById("startButton").addEventListener("click", startDailyGame);
 document.getElementById("wordForm").addEventListener("submit", event => {
